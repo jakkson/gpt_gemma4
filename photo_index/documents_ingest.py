@@ -136,7 +136,24 @@ NOISE_DIR_NAMES = frozenset({
 #          documents; one such bundle in this user's tree had >1.2M cached
 #          icons inside it, which is the kind of pollution we never want
 #          fed into FTS or VLM).
-NOISE_DIR_SUFFIXES = (".egg-info", ".dist-info", ".dcmd")
+#   .app: macOS application bundles (e.g. TurboTax 2016.app) — thousands of
+#          framework DLLs / resource PDFs, never user documents.
+#   .logicx: Logic Pro project packages (sample/media guts, not documents).
+#   .noindex: OS-designated "do not index" caches (e.g. Character Animator
+#          repo.noindex / temp.noindex).
+#   .photoslibrary: Apple Photos library package (owned by the photos ingest,
+#          never crawled here as loose documents).
+NOISE_DIR_SUFFIXES = (
+    ".egg-info", ".dist-info", ".dcmd",
+    ".app", ".logicx", ".noindex", ".photoslibrary",
+)
+
+# iWork PACKAGE bundles (directory form). Their internals (Index.zip, Data/,
+# preview guts) are pruned from the WALK so we don't index them as loose files,
+# but a single-FILE .pages/.key/.numbers is still extracted via extract_iwork().
+# Deliberately NOT in NOISE_DIR_SUFFIXES: that set also drives is_noise_path()
+# and prune_index, which would wrongly suppress/delete single-file iWork docs.
+IWORK_PACKAGE_SUFFIXES = (".pages", ".key", ".numbers")
 
 
 def is_noise_path(rel_parts: tuple[str, ...]) -> bool:
@@ -146,6 +163,21 @@ def is_noise_path(rel_parts: tuple[str, ...]) -> bool:
             return True
         if seg.endswith(NOISE_DIR_SUFFIXES):
             return True
+    return False
+
+
+def _should_prune_dir(name: str) -> bool:
+    """True if os.walk should NOT descend into this directory — hidden dirs,
+    vendored/generated noise dirs, OS caches, and app/project/iWork bundles.
+    Pruning at the directory level (instead of filtering each file after the
+    fact) is what stops the walk from enumerating ~1M files buried inside app
+    bundles, sample libraries, and project caches."""
+    if name.startswith("."):
+        return True
+    if name in NOISE_DIR_NAMES:
+        return True
+    if name.endswith(NOISE_DIR_SUFFIXES) or name.endswith(IWORK_PACKAGE_SUFFIXES):
+        return True
     return False
 
 
@@ -379,6 +411,53 @@ def extract_xls(path: Path) -> str:
     return "\n".join(parts)
 
 
+def extract_iwork(path: Path) -> str | None:
+    """Pull text from a single-file iWork doc (.pages/.key/.numbers) via its
+    embedded PDF preview. Modern iWork stores content as IWA protobuf we can't
+    read directly, but most files embed a preview.pdf we CAN read. Returns None
+    when the file isn't a readable zip or has no embedded preview — the caller
+    then falls through to textutil / unsupported, so this never regresses an
+    older .pages that textutil already handled."""
+    import io
+    import zipfile
+
+    try:
+        if not zipfile.is_zipfile(path):
+            return None
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+            pdf_name = next(
+                (n for n in names if n.lower().endswith("preview.pdf")), None
+            ) or next(
+                (
+                    n for n in names
+                    if n.lower().endswith(".pdf")
+                    and ("preview" in n.lower() or "quicklook" in n.lower())
+                ),
+                None,
+            )
+            if pdf_name is None:
+                return None
+            data = z.read(pdf_name)
+    except Exception:
+        return None
+
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(data), strict=False)
+        parts: list[str] = []
+        for page in reader.pages:
+            try:
+                parts.append(page.extract_text() or "")
+            except Exception:
+                continue
+        text = "\n".join(parts).strip()
+        return text or None
+    except Exception:
+        return None
+
+
 def extract_rtf(path: Path) -> str:
     from striprtf.striprtf import rtf_to_text
 
@@ -469,7 +548,21 @@ def extract_auto(path: Path, ext: str) -> tuple[str | None, str, str | None]:
         if ext == ".xlsx":
             return extract_xlsx(path), "openpyxl", None
         if ext == ".xls":
-            return extract_xls(path), "xlrd", None
+            try:
+                return extract_xls(path), "xlrd", None
+            except Exception as xls_err:
+                # Some ".xls" files are really renamed .xlsx (xlrd raises
+                # XLRDError: "Excel xlsx file; not supported"). Retry openpyxl
+                # before giving up; on failure re-raise so the outer handler
+                # falls through to textutil / unsupported as before.
+                try:
+                    return (
+                        extract_xlsx(path),
+                        "xlrd|openpyxl",
+                        f"{type(xls_err).__name__}: {xls_err}",
+                    )
+                except Exception:
+                    raise xls_err
         if ext == ".epub":
             return extract_epub(path), "epub-zip", None
         if ext == ".rtf":
@@ -479,6 +572,11 @@ def extract_auto(path: Path, ext: str) -> tuple[str | None, str, str | None]:
                 err_str = f"{type(e).__name__}: {e}"
                 t = extract_textutil(path)
                 return (t if t else None), "striprtf|textutil", err_str
+        if ext in IWORK_PACKAGE_SUFFIXES:
+            t = extract_iwork(path)
+            if t and len(t.strip()) > 10:
+                return t, "iwork-preview", None
+            # else fall through to textutil (older iWork) / unsupported
         if ext in _TEXT_EXT:
             return extract_text_plain(path), "plaintext", None
     except ImportError as e:
@@ -642,7 +740,22 @@ def run_documents_ingest(
             finished=False,
         )
 
-    for p in root.rglob("*"):
+    def _iter_files():
+        """Walk the tree, PRUNING whole subtrees (app/project/iWork bundles,
+        noise dirs, hidden dirs) before descending — os.walk lets us edit
+        dirnames in place, which root.rglob('*') cannot. This is what keeps the
+        walk from enumerating the ~1M files inside bundles and sample libraries."""
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not _should_prune_dir(d)]
+            if exclude_prefixes:
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not str(Path(dirpath, d).resolve()).startswith(exclude_prefixes)
+                ]
+            for fn in filenames:
+                yield Path(dirpath) / fn
+
+    for p in _iter_files():
         if not p.is_file():
             continue
         walk_files += 1
