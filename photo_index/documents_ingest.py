@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html.parser
 import json
 import os
 import re
@@ -199,6 +200,7 @@ def _should_skip_unchanged(
     mtime_ns: int,
     size: int,
     force: bool,
+    require_extractor: str | None = None,
 ) -> bool:
     if force:
         return False
@@ -213,6 +215,10 @@ def _should_skip_unchanged(
     blob = row[0] or ""
     m = re.search(r"mtime_ns=(\d+)\s+size=(\d+)", blob)
     if not m:
+        return False
+    # Rows from a superseded extractor (e.g. HTML once stored as raw markup)
+    # are redone once even though the file itself is unchanged.
+    if require_extractor and f"extractor={require_extractor}" not in blob:
         return False
     return int(m.group(1)) == mtime_ns and int(m.group(2)) == size
 
@@ -516,6 +522,88 @@ def extract_epub(path: Path) -> str:
     return "\n\n".join(parts)
 
 
+_HTML_EXT = frozenset({".html", ".htm", ".xhtml"})
+_HTML_SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template", "head"})
+_HTML_BLOCK_TAGS = frozenset({
+    "br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "section",
+    "article", "header", "footer", "nav", "aside", "main", "table", "ul", "ol",
+    "blockquote", "pre", "hr", "dt", "dd", "figcaption", "details", "summary",
+})
+
+
+class _HTMLTextExtractor(html.parser.HTMLParser):
+    """Visible text of a standalone HTML page. Inline <script> bodies are kept
+    aside: JS-rendered reports often hold their real content in a data blob."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.parts: list[str] = []
+        self.scripts: list[str] = []
+        self._skip_depth = 0
+        self._in_title = False
+        self._in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "title":
+            self._in_title = True
+        if tag in _HTML_SKIP_TAGS:
+            self._skip_depth += 1
+            self._in_script = tag == "script"
+        elif tag in ("td", "th"):
+            self.parts.append(" | ")
+        elif tag in _HTML_BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        if tag in _HTML_BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+        if tag in _HTML_SKIP_TAGS and self._skip_depth:
+            self._skip_depth -= 1
+            self._in_script = False
+        elif tag in _HTML_BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+        elif self._in_script:
+            self.scripts.append(data)
+        elif not self._skip_depth:
+            self.parts.append(data)
+
+
+def _tidy_ws(s: str) -> str:
+    s = re.sub(r"[ \t\r\f\v]+", " ", s)
+    s = re.sub(r" *\n *", "\n", s)
+    return re.sub(r"\n{3,}", "\n\n", s).strip()
+
+
+def extract_html(path: Path) -> str:
+    raw = extract_text_plain(path)
+    p = _HTMLTextExtractor()
+    try:
+        p.feed(raw)
+        p.close()
+    except Exception:
+        return _tidy_ws(re.sub(r"<[^>]+>", " ", raw))
+    title = _tidy_ws(p.title)
+    body = _tidy_ws("".join(p.parts))
+    # Body text is tiny but scripts are big → content is JS-rendered; index the
+    # script text (minus base64 blobs) so the page's data is still searchable.
+    if len(body) < 300:
+        js = re.sub(r"data:[\w/+.-]+;base64,[A-Za-z0-9+/=]+", " ", "\n".join(p.scripts))
+        if len(js.strip()) > len(body):
+            body = (body + "\n\n" + _tidy_ws(js)).strip()
+    if title and not body.startswith(title):
+        body = f"{title}\n\n{body}"
+    return body
+
+
 def extract_textutil(path: Path) -> str | None:
     """macOS `textutil` converts legacy Word / Pages / RTF / HTML and more."""
     try:
@@ -565,6 +653,8 @@ def extract_auto(path: Path, ext: str) -> tuple[str | None, str, str | None]:
                     raise xls_err
         if ext == ".epub":
             return extract_epub(path), "epub-zip", None
+        if ext in _HTML_EXT:
+            return extract_html(path), "html", None
         if ext == ".rtf":
             try:
                 return extract_rtf(path), "striprtf", None
@@ -611,6 +701,7 @@ def run_documents_ingest(
     max_chars_per_file: int,
     exclude: tuple[str, ...] = (),
     index_media_filenames: bool = False,
+    include_exts: tuple[str, ...] = (),
 ) -> dict[str, int | float]:
     root = Path(os.path.abspath(root)).resolve()
     if not root.is_dir():
@@ -621,6 +712,11 @@ def run_documents_ingest(
     )
     if exclude_prefixes:
         _log(f"[documents] excluding paths under: {', '.join(exclude_prefixes)}")
+    only_exts = frozenset(
+        (e if e.startswith(".") else "." + e).lower() for e in include_exts
+    )
+    if only_exts:
+        _log(f"[documents] only file types: {' '.join(sorted(only_exts))}")
 
     conn = connect(index_db_path)
     init_schema(conn)
@@ -763,6 +859,8 @@ def run_documents_ingest(
             skipped_temp += 1
             continue
         ext = p.suffix.lower()
+        if only_exts and ext not in only_exts:
+            continue
         is_media = ext in _VIDEO_EXT or ext in _AUDIO_EXT
         # Video/audio: index the FILENAME only (searchable by name, no content
         # extraction / transcription / VLM) when enabled; else skip entirely.
@@ -819,7 +917,10 @@ def run_documents_ingest(
         mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
         size_i = int(st.st_size)
 
-        if _should_skip_unchanged(conn, uuid, mtime_ns, size_i, force):
+        if _should_skip_unchanged(
+            conn, uuid, mtime_ns, size_i, force,
+            require_extractor="html" if ext in _HTML_EXT else None,
+        ):
             skipped_dup += 1
             continue
 
@@ -864,6 +965,16 @@ def run_documents_ingest(
         if not text_raw or not text_raw.strip():
             skipped_empty += 1
             _log(f"[documents skip empty] {path.name} ({how})")
+            if not extract_err:
+                # A clean read with no text means any older rows (e.g. raw HTML
+                # markup from a superseded extractor) are stale, not content.
+                try:
+                    conn.execute(
+                        "DELETE FROM photo_meta WHERE uuid = ? OR uuid LIKE ?",
+                        (uuid, uuid + "#%"),
+                    )
+                except Exception:
+                    pass
             if extract_err:
                 # Couldn't extract anything AND an exception was raised → also
                 # surface in the errors bucket so it shows up under "errors".
@@ -1026,6 +1137,13 @@ def main(argv: list[str] | None = None) -> None:
         help="Skip files under this path (repeatable). E.g. a noisy subfolder.",
     )
     p.add_argument(
+        "--include-ext",
+        action="append",
+        default=[],
+        metavar="EXT",
+        help="Only index files with this extension (repeatable, e.g. .html). Default: all supported.",
+    )
+    p.add_argument(
         "--no-global-ingest-lock",
         action="store_true",
         help="Don't use shared content-ingest.lock (not recommended).",
@@ -1060,6 +1178,7 @@ def main(argv: list[str] | None = None) -> None:
             max_chars_per_file=max(10_000, args.max_chars_per_file),
             exclude=tuple(args.exclude),
             index_media_filenames=args.index_media_filenames,
+            include_exts=tuple(args.include_ext),
         )
 
     if args.no_global_ingest_lock:

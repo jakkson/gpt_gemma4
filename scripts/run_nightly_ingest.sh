@@ -144,6 +144,19 @@ for extra in "${EXTRA_DOC_ROOTS[@]}"; do
   fi
 done
 
+# ~/Documents (iCloud Desktop & Documents): HTML pages ONLY. The rest of that
+# tree is mostly plugin/sample-library installs; the user's standalone .html
+# reports live here. Placeholders download from iCloud on first read (~3 s
+# each, once); unchanged files after that are skipped by mtime/size.
+HOME_DOCS_ROOT="${PHOTO_INDEX_HOME_DOCS_ROOT:-$HOME/Documents}"
+if ! past_deadline && [[ -d "$HOME_DOCS_ROOT" ]]; then
+  echo "[nightly] ingesting HTML pages under: $HOME_DOCS_ROOT"
+  "$PYTHON_BIN" -m photo_index.documents_ingest \
+    --db "$ROOT/data/photo_index.sqlite" --root "$HOME_DOCS_ROOT" --progress-every 50 \
+    --include-ext .html --include-ext .htm --include-ext .xhtml \
+    || echo "[nightly warn] ~/Documents HTML ingest failed"
+fi
+
 # Apple Calendar events (personal cals in full, holidays next 365 d, subscribed
 # skipped). Reads a copy of the store so a running Calendar app can't lock it.
 if ! past_deadline; then
