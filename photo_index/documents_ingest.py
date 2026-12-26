@@ -8,6 +8,7 @@ import html.parser
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1080,6 +1081,165 @@ def run_documents_ingest(
     }
 
 
+# --- Purging rows for deleted / renamed files ---------------------------------
+#
+# The walk only adds/refreshes rows; a file deleted or renamed on disk leaves its
+# rows behind forever. --purge-missing removes doc: rows under --root whose file
+# is gone. Existence is checked with lstat only (never reads content), so Dropbox
+# / iCloud online-only placeholders count as present.
+
+_DEFAULT_BACKUP_DIR = Path.home() / "gemma_llm_backups"
+_PURGE_MAX_MISSING_FRAC = 0.5
+
+
+def _path_missing(p: str) -> bool:
+    """True only when the OS says the path definitely isn't there."""
+    try:
+        os.lstat(p)
+        return False
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False  # permission / I/O trouble: not proof it's gone
+
+
+def _root_prefixes(root: Path) -> list[str]:
+    """Root as typed (absolute) and fully resolved — rows may carry either form."""
+    forms = {os.path.abspath(os.path.expanduser(str(root))), str(Path(root).expanduser().resolve())}
+    return sorted(f.rstrip("/") + "/" for f in forms)
+
+
+def _find_missing(conn: sqlite3.Connection, prefixes: list[str]) -> tuple[int, dict[str, list[str]]]:
+    """(indexed files under root, {missing path: [row uuids]})."""
+    by_path: dict[str, list[str]] = {}
+    for pre in prefixes:
+        for uuid, p in conn.execute(
+            "SELECT uuid, image_path_used FROM photo_meta "
+            "WHERE uuid LIKE 'doc:%' AND substr(image_path_used, 1, ?) = ?",
+            (len(pre), pre),
+        ):
+            by_path.setdefault(p, []).append(uuid)
+    missing = {p: us for p, us in by_path.items() if p and _path_missing(p)}
+    return len(by_path), missing
+
+
+def _report_missing(missing: dict[str, list[str]], prefixes: list[str], top: int) -> None:
+    per_dir: dict[str, list[int]] = {}
+    for p, us in missing.items():
+        d = os.path.dirname(p)
+        for pre in prefixes:
+            if (d + "/").startswith(pre):
+                d = d[len(pre):] or "."
+                break
+        acc = per_dir.setdefault(d, [0, 0])
+        acc[0] += 1
+        acc[1] += len(us)
+    ranked = sorted(per_dir.items(), key=lambda kv: -kv[1][1])
+    _log(f"[purge-missing] {'rows':>7} {'files':>6}  folder (relative to root)")
+    for d, (nf, nr) in ranked[:top]:
+        _log(f"[purge-missing] {nr:7} {nf:6}  {d}")
+    if len(ranked) > top:
+        rest = ranked[top:]
+        _log(
+            f"[purge-missing] {sum(r[1][1] for r in rest):7} "
+            f"{sum(r[1][0] for r in rest):6}  …{len(rest)} more folders"
+        )
+
+
+def purge_missing(
+    *,
+    root: Path,
+    index_db_path: Path,
+    dry_run: bool,
+    backup_dir: Path = _DEFAULT_BACKUP_DIR,
+    max_missing_frac: float = _PURGE_MAX_MISSING_FRAC,
+    top: int = 40,
+) -> dict[str, int | str]:
+    """Delete doc: rows under ``root`` whose files no longer exist on disk.
+
+    Skips entirely when the root folder itself is missing (unmounted drive,
+    Dropbox not running) or when an implausibly large share of files is missing.
+    A real run first snapshots the DB with VACUUM INTO into ``backup_dir``.
+    """
+    root = Path(os.path.abspath(os.path.expanduser(str(root))))
+    result: dict[str, int | str] = {"files_missing": 0, "rows_missing": 0, "rows_deleted": 0}
+    if not root.is_dir():
+        _log(f"[purge-missing] root not present/mounted: {root} — skipping, nothing purged.")
+        result["skipped"] = "root_missing"
+        return result
+
+    prefixes = _root_prefixes(root)
+    ro = sqlite3.connect(f"file:{index_db_path}?mode=ro", uri=True)
+    try:
+        ro.execute("PRAGMA busy_timeout=120000")
+        n_files, missing = _find_missing(ro, prefixes)
+    finally:
+        ro.close()
+    n_rows = sum(len(us) for us in missing.values())
+    result.update(files_indexed=n_files, files_missing=len(missing), rows_missing=n_rows)
+    _log(
+        f"[purge-missing] root={root}: {n_files} indexed files, "
+        f"{len(missing)} missing on disk → {n_rows} stale rows"
+    )
+    if not missing:
+        return result
+    _report_missing(missing, prefixes, top)
+
+    frac = len(missing) / max(1, n_files)
+    if frac > max_missing_frac:
+        _log(
+            f"[purge-missing] {frac:.0%} of indexed files are missing (> {max_missing_frac:.0%}) — "
+            "looks like a partially mounted/synced root. Refusing to purge; "
+            "raise --purge-max-missing-frac if this is really intended."
+        )
+        result["skipped"] = "too_many_missing"
+        return result
+
+    if dry_run:
+        _log("[purge-missing] dry run — nothing deleted.")
+        return result
+
+    backup_dir = Path(os.path.expanduser(str(backup_dir)))
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    db_size = index_db_path.stat().st_size
+    free = shutil.disk_usage(backup_dir).free
+    if free < db_size * 1.2:
+        raise RuntimeError(
+            f"not enough free space in {backup_dir} for a backup "
+            f"({free / 1e9:.1f} GB free, DB is {db_size / 1e9:.1f} GB); nothing purged"
+        )
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = backup_dir / f"{index_db_path.stem}.pre-purge-missing-{stamp}.sqlite"
+    _log(f"[purge-missing] backing up DB → {backup} (VACUUM INTO; may take a few minutes)…")
+    t = time.perf_counter()
+    conn = connect(index_db_path)
+    try:
+        conn.execute("VACUUM INTO ?", (str(backup),))
+        _log(f"[purge-missing] backup done ({_fmt_elapsed(time.perf_counter() - t)}, "
+             f"{backup.stat().st_size / 1e9:.2f} GB)")
+        result["backup"] = str(backup)
+
+        # Re-check after the (slow) backup: a file that re-synced in the
+        # meantime keeps its rows.
+        uuids = [u for p, us in missing.items() if _path_missing(p) for u in us]
+        deleted = 0
+        for i in range(0, len(uuids), 500):
+            batch = uuids[i:i + 500]
+            cur = conn.execute(
+                f"DELETE FROM photo_meta WHERE uuid IN ({','.join('?' * len(batch))})", batch
+            )
+            deleted += cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    result["rows_deleted"] = deleted
+    _log(
+        f"[purge-missing] deleted {deleted} rows. To undo: stop search + ingest, then "
+        f"copy {backup} over {index_db_path} (and remove its -wal/-shm files)."
+    )
+    return result
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(
         description="Index PDF / Office / text files under a folder into photo_index.sqlite."
@@ -1153,6 +1313,32 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Don't run caffeinate (long runs may sleep).",
     )
+    p.add_argument(
+        "--purge-missing",
+        action="store_true",
+        help="Instead of ingesting: delete doc: rows under --root whose files no longer "
+             "exist (deleted/renamed). Backs up the DB with VACUUM INTO first. "
+             "Skips if the root folder itself is missing.",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --purge-missing: report per-folder counts only, delete nothing.",
+    )
+    p.add_argument(
+        "--backup-dir",
+        type=str,
+        default=str(_DEFAULT_BACKUP_DIR),
+        help="With --purge-missing: where the pre-purge DB snapshot goes "
+             "(default: ~/gemma_llm_backups).",
+    )
+    p.add_argument(
+        "--purge-max-missing-frac",
+        type=float,
+        default=_PURGE_MAX_MISSING_FRAC,
+        help="With --purge-missing: refuse if more than this share of the root's "
+             "indexed files is missing (guards against half-mounted roots).",
+    )
     args = p.parse_args(argv)
 
     index_db_path = Path(os.path.abspath(args.db))
@@ -1160,6 +1346,28 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.commit_every < 1:
         p.error("--commit-every must be >= 1")
+    if args.dry_run and not args.purge_missing:
+        p.error("--dry-run only applies to --purge-missing")
+
+    if args.purge_missing:
+        def do_purge() -> None:
+            purge_missing(
+                root=root,
+                index_db_path=index_db_path,
+                dry_run=args.dry_run,
+                backup_dir=Path(args.backup_dir),
+                max_missing_frac=args.purge_max_missing_frac,
+            )
+
+        if args.dry_run or args.no_global_ingest_lock:
+            do_purge()
+            return
+        with global_ingest_lock() as have_lock:
+            if not have_lock:
+                _log("[lock] A content ingest is running; not purging now.")
+                sys.exit(1)
+            do_purge()
+        return
 
     if not args.no_keep_awake:
         start_keep_awake(_log)
