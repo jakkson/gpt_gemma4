@@ -157,6 +157,21 @@ if ! past_deadline && [[ -d "$HOME_DOCS_ROOT" ]]; then
     || echo "[nightly warn] ~/Documents HTML ingest failed"
 fi
 
+# Drop rows for files deleted/renamed since they were indexed (the walks above
+# only add/refresh). One VACUUM INTO snapshot to ~/gemma_llm_backups/ is taken
+# only when something will actually be deleted; the newest 3 are kept. Roots
+# whose folder is missing (unmounted) or that look half-synced are skipped.
+if ! past_deadline; then
+  echo "[nightly] purging rows for deleted/renamed documents ..."
+  purge_args=(--purge-root "$HOME/Dropbox/Documents" --purge-root "$BOOKS_ROOT"
+              --purge-root "$HOME_DOCS_ROOT")
+  for extra in "${EXTRA_DOC_ROOTS[@]}"; do purge_args+=(--purge-root "$extra"); done
+  "$PYTHON_BIN" -m photo_index.documents_ingest \
+    --db "$ROOT/data/photo_index.sqlite" --purge-missing "${purge_args[@]}" \
+    --no-keep-awake \
+    || echo "[nightly warn] purge-missing failed"
+fi
+
 # Apple Calendar events (personal cals in full, holidays next 365 d, subscribed
 # skipped). Reads a copy of the store so a running Calendar app can't lock it.
 if ! past_deadline; then
