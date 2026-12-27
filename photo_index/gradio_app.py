@@ -661,6 +661,20 @@ def _query_contains_term(q: str, term: str) -> bool:
     return bool(re.search(rf"\b{re.escape(term)}\b", q))
 
 
+def _mentions_any(q: str, terms) -> bool:
+    """Whole-word intent check that tolerates simple inflections ("emails",
+    "texting", "charges"). Plain substring tests misfire on words that merely
+    contain a trigger — "st*rate*gy" read as a finance query and buried every
+    document under mail."""
+    for t in terms:
+        if " " in t:
+            if t in q:
+                return True
+        elif re.search(rf"\b{re.escape(t)}(?:s|es|ed|ing)?\b", q):
+            return True
+    return False
+
+
 def _is_aggregate_finance_query(question: str) -> bool:
     """True for questions that need synthesis across many finance records,
     e.g. "how much am I paying in subscriptions per month?"."""
@@ -2226,9 +2240,9 @@ def _retrieve_rows(
             "text", "message", "sms", "imessage", "capital one", "bank", "statement",
             "email", "outlook", "mailbox",
         )
-        boost_messages = any(t in ql for t in finance_terms + wants_messages)
-        wants_money = any(t in ql for t in finance_terms)
-        wants_visual = any(t in ql for t in _VISUAL_QUERY_TERMS)
+        boost_messages = _mentions_any(ql, finance_terms + wants_messages)
+        wants_money = _mentions_any(ql, finance_terms)
+        wants_visual = _mentions_any(ql, _VISUAL_QUERY_TERMS)
         # Photo-discovery: user asked for photos/images and it isn't a
         # message/mail or finance lookup. Seed recent photo-library rows
         # directly (FTS can't find them: "photo"/"recent" are stripped as
@@ -2280,7 +2294,7 @@ def _retrieve_rows(
             "subscription", "cost", "pay", "paying", "paid", "amount", "money",
             "spend", "spending", "owe", "due", "rate", "monthly", "per month",
         )
-        if any(t in ql for t in _finance_trigger):
+        if _mentions_any(ql, _finance_trigger):
             # Currency-bearing message sweep: pull every message that contains
             # a real $X.XX or $X figure. This guarantees Capital One charge
             # alerts surface for aggregate finance questions even if the query
