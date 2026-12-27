@@ -360,7 +360,19 @@ def extract_xlsx(path: Path) -> str:
             return c.strftime("%a %m-%d")
         return str(c).strip()
 
-    wb = load_workbook(path, read_only=True, data_only=True)
+    # openpyxl rejects by FILENAME extension, so a renamed workbook (".xls"
+    # that's really xlsx) must be handed over as an open file instead.
+    fh = None
+    src = path
+    if path.suffix.lower() not in (".xlsx", ".xlsm", ".xltx", ".xltm"):
+        fh = open(path, "rb")
+        src = fh
+    try:
+        wb = load_workbook(src, read_only=True, data_only=True)
+    except Exception:
+        if fh:
+            fh.close()
+        raise
     parts: list[str] = []
     try:
         for sheet in wb.worksheets:
@@ -398,7 +410,17 @@ def extract_xlsx(path: Path) -> str:
                 parts.append(f"{label} — {body}" if label else body)
     finally:
         wb.close()
+        if fh:
+            fh.close()
     return "\n".join(parts)
+
+
+def _is_zip(path: Path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"PK\x03\x04"
+    except OSError:
+        return False
 
 
 def extract_xls(path: Path) -> str:
@@ -637,6 +659,9 @@ def extract_auto(path: Path, ext: str) -> tuple[str | None, str, str | None]:
         if ext == ".xlsx":
             return extract_xlsx(path), "openpyxl", None
         if ext == ".xls":
+            # A zip-signature ".xls" is a renamed xlsx: read it as one directly.
+            if _is_zip(path):
+                return extract_xlsx(path), "openpyxl", None
             try:
                 return extract_xls(path), "xlrd", None
             except Exception as xls_err:
