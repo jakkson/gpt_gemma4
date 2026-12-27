@@ -1237,6 +1237,16 @@ _CALENDAR_PHRASES = (
 )
 
 
+# Query words that name the KIND of lookup ("next appointment on my calendar"),
+# not its topic — excluded when deciding which events a "next X" query is about.
+_CAL_GENERIC_TERMS = frozenset({
+    "calendar", "schedule", "scheduled", "agenda", "appointment", "appointments",
+    "appt", "appts", "meeting", "meetings", "event", "events", "reminder",
+    "reminders", "plans", "booked", "next", "upcoming", "coming", "future",
+    "soon", "soonest", "week", "month", "weekend", "today", "tomorrow", "have",
+})
+
+
 def _is_calendar_query(question: str) -> bool:
     ql = (question or "").lower()
     # An explicit non-calendar corpus ("using Apple Notes", "search my documents")
@@ -2627,6 +2637,22 @@ def _retrieve_rows(
         wants_calendar = _is_calendar_query(question)
         cal_window = _calendar_window(question) if wants_calendar else None
         cal_future = wants_calendar and _wants_future(question)
+        # "next telemedicine appointment": the topic word must gate which future
+        # events lead. Otherwise every upcoming event (awards dates, rent) gets
+        # cal_pref and buries the matching — possibly past — appointment, and
+        # the model can't say "none upcoming; the last one was …".
+        cal_topic_terms = (
+            [t for t in _query_content_terms(ql) if t not in _CAL_GENERIC_TERMS]
+            if cal_future and not cal_window else []
+        )
+
+        def _cal_topic_match(r: sqlite3.Row) -> bool:
+            txt = str(r["ocr_text"] or "").lower()
+            return any(_term_in(t, txt) for t in cal_topic_terms)
+
+        cal_topic_hit = bool(cal_topic_terms) and any(
+            str(r["uuid"]).startswith("cal:") and _cal_topic_match(r) for r in rows
+        )
         # Sender/year scoping signals for the two sweeps above (used in score()).
         named_sender = _named_email_sender(question)
         query_years = _query_years(question)
@@ -2767,7 +2793,19 @@ def _retrieve_rows(
                         entity_bonus += 30.0
                     else:
                         entity_bonus -= 20.0  # right kind, wrong dates
-                if cal_future and not cal_window and row_day >= today_str:
+                topic_ok = not cal_topic_hit or _cal_topic_match(r)
+                if cal_topic_hit and topic_ok:
+                    # Pure date order for the matching events: soonest upcoming
+                    # (tier 2), then most recent past (tier 1) — so with nothing
+                    # scheduled the answer is "none; the last one was …".
+                    try:
+                        days = (datetime.strptime(row_day, "%Y-%m-%d").date()
+                                - datetime.now().date()).days
+                    except ValueError:
+                        days = None
+                    if days is not None:
+                        return (2 if days >= 0 else 1, 0, float(-abs(days)), 0.0, str(r["date_iso"] or ""))
+                if cal_future and not cal_window and row_day >= today_str and topic_ok:
                     cal_pref = 1
                     # Soonest upcoming wins: decay the bonus with days away so the
                     # very next appointment outranks later ones.
