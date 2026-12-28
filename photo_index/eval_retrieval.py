@@ -17,6 +17,9 @@ where ``expect`` holds one of:
   "no_future":   substring that no top-3 row dated today-or-later may contain
                  (a "next X" with nothing scheduled must not invent one)
   "absent":      substring that must not appear in any top-3 row
+  "cal_in_window": true — the query names a date window ("tomorrow"): if the
+                 calendar has events in it, one must be among the top-K rows;
+                 if it has none, the case passes (nothing to find)
 plus optional "self_correct_only": true to run a case only with --corrected.
 
 Usage:
@@ -28,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import os
 import sys
 from datetime import date
@@ -41,7 +45,7 @@ _DB = _ROOT / "data" / "photo_index.sqlite"
 _CASES = Path(os.environ.get("PHOTO_INDEX_EVAL_CASES", _ROOT / "data" / "eval_cases.json"))
 _MODEL = os.environ.get("PHOTO_INDEX_QA_MODEL", "qwen3-30b-a3b-instruct-2507")
 
-_EXPECT_KEYS = ("text", "uuid_prefix", "no_future", "absent")
+_EXPECT_KEYS = ("text", "uuid_prefix", "no_future", "absent", "cal_in_window")
 
 
 def load_cases(path: Path = _CASES) -> list[tuple[str, dict]]:
@@ -61,7 +65,27 @@ def _row_blob(r) -> str:
     return f"{r['filename'] or ''} {r['ocr_text'] or ''}".lower()
 
 
-def _passes(rows, expect) -> bool:
+def _window_events(q: str) -> tuple[tuple[str, str], set[str]]:
+    """The query's date window and the cal: events that fall inside it."""
+    from photo_index.gradio_app import _calendar_window
+
+    win = _calendar_window(q)
+    if win is None:
+        sys.exit(f"cal_in_window case names no date window: {q!r}")
+    conn = sqlite3.connect(f"file:{_DB}?mode=ro", uri=True)
+    try:
+        uuids = {u for (u,) in conn.execute(
+            "SELECT uuid FROM photo_meta WHERE uuid LIKE 'cal:%' "
+            "AND substr(date_iso,1,10) BETWEEN ? AND ?", win)}
+    finally:
+        conn.close()
+    return win, uuids
+
+
+def _passes(rows, expect, q: str = "") -> bool:
+    if expect.get("cal_in_window"):
+        _, events = _window_events(q)
+        return not events or any(str(r["uuid"]) in events for r in rows)
     if "uuid_prefix" in expect:
         return any(str(r["uuid"]).startswith(expect["uuid_prefix"]) for r in rows)
     if "no_future" in expect:
@@ -78,7 +102,11 @@ def _passes(rows, expect) -> bool:
     return any(needle in _row_blob(r) for r in rows)
 
 
-def _want_label(expect: dict) -> str:
+def _want_label(expect: dict, q: str = "") -> str:
+    if expect.get("cal_in_window"):
+        win, events = _window_events(q)
+        span = win[0] if win[0] == win[1] else f"{win[0]}..{win[1]}"
+        return f"cal_in_window:{span} ({len(events)} events)"
     for k in _EXPECT_KEYS:
         if k in expect:
             return expect[k] if k in ("text", "uuid_prefix") else f"{k}:{expect[k]}"
@@ -111,10 +139,10 @@ def main(argv=None) -> None:
             rows, note = _retrieve_rows_corrected(_DB, q, args.top_k, sort, False, _MODEL)
         else:
             rows = _retrieve_rows(_DB, q, args.top_k, sort, False)
-        ok = _passes(rows, expect)
+        ok = _passes(rows, expect, q)
         passed += ok
         tail = f"  (rewrote → {note!r})" if note else ""
-        print(f"  [{'PASS' if ok else 'FAIL'}] {q[:52]:52s} want={_want_label(expect)!r}{tail}")
+        print(f"  [{'PASS' if ok else 'FAIL'}] {q[:52]:52s} want={_want_label(expect, q)!r}{tail}")
 
     print(f"\n{passed}/{total} passed"
           f"{' (self-correcting)' if args.corrected else ' (base)'}")
