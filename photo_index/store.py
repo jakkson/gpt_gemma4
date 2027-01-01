@@ -313,9 +313,23 @@ _PROMPT_LONG_TEXT_FIELDS = ("ocr_text", "vlm_text")
 _PROMPT_SKIP_FIELDS = ("rank", "embedding", "score")
 
 
+# Newsletter "preheader" padding: runs of invisible joiners / soft hyphens /
+# zero-width chars that can eat half a record's prompt budget before any text.
+_INVISIBLE_PAD_RE = re.compile(r"[\u034f\u00ad\u200b-\u200f\u2060\ufeff\u180e]+")
+_SPACE_RUN_RE = re.compile(r"[ \t\u00a0\u2007\u202f]{2,}")
+
+
+def _strip_invisible_padding(v: str) -> str:
+    v = _INVISIBLE_PAD_RE.sub("", v)
+    return _SPACE_RUN_RE.sub(" ", v)
+
+
 def row_to_prompt_block(row: sqlite3.Row, *, field_char_cap: int | None = None) -> str:
     cap = _PROMPT_FIELD_CHAR_CAP if field_char_cap is None else field_char_cap
     d = {k: row[k] for k in row.keys() if k not in _PROMPT_SKIP_FIELDS}
+    for f in _PROMPT_LONG_TEXT_FIELDS:
+        if isinstance(d.get(f), str):
+            d[f] = _strip_invisible_padding(d[f])
     if cap and cap > 0:
         for f in _PROMPT_LONG_TEXT_FIELDS:
             v = d.get(f)

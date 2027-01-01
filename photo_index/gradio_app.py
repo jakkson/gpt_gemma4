@@ -535,7 +535,9 @@ TONE & STYLE (important)
   already listed below your answer, so never paste raw uuids, filenames, or
   file paths into the prose.
 - If it feels natural, close with one short follow-up offer (e.g. "Want me to
-  break that down by month?"). Keep it to one sentence.
+  break that down by month?"). Keep it to one sentence. Only offer something
+  the records below actually contain — never offer to pull out names, titles,
+  or amounts that appear only behind a link or aren't in the records at all.
 """
         cite_rule = (
             "- Attribute each fact to its source conversationally (who sent it and "
@@ -939,12 +941,14 @@ def _safe_chat_lp(*, model: str, prompt: str) -> tuple[str, str | None, float | 
 # break it down") without re-searching for the literal words, we stash the last
 # search's retrieved records + Q/A here, and the follow-up chat reuses those same
 # records as context (no fresh retrieval) plus the running conversation history.
-_LAST_CONVO: dict[str, Any] = {"context": "", "turns": []}
+_LAST_CONVO: dict[str, Any] = {"context": "", "turns": [], "uuids": []}
 
 
-def _set_last_convo(context: str, question: str, answer: str) -> None:
+def _set_last_convo(context: str, question: str, answer: str,
+                    uuids: list[str] | None = None) -> None:
     _LAST_CONVO["context"] = context or ""
     _LAST_CONVO["turns"] = [(question, answer)] if (question or answer) else []
+    _LAST_CONVO["uuids"] = list(uuids or [])
 
 
 def _seed_chat_from_last() -> list:
@@ -979,6 +983,12 @@ def _chat_system_prompt(context: str) -> str:
         "and never paste raw uuids or filenames.\n"
         "- If the user asks for something the records and prior turns don't "
         "support, say so briefly rather than inventing it.\n"
+        "- If the user is accepting something you offered earlier (\"yes\", "
+        "\"pull the list\"), deliver it from the records. If the records turn "
+        "out not to contain it (e.g. the titles are only behind a link), say "
+        "that plainly and say what the records DO contain — never substitute "
+        "unrelated records that merely share a word with the request, and "
+        "don't mention records that are off-topic.\n"
         "- NEVER say you 'cannot access' the user's email, messages, photos, or "
         "files, or that you lack access to external servers — these are the "
         "user's OWN indexed records, already retrieved below. If they contain "
@@ -1029,72 +1039,174 @@ _FOLLOWUP_META = frozenset({
 })
 
 
+_CONDENSE_TURN_CHARS = 1500
+
+
+def _recent_transcript(history: list, max_msgs: int = 6) -> str:
+    lines: list[str] = []
+    for m in (history or [])[-max_msgs:]:
+        role = m.get("role") if isinstance(m, dict) else None
+        if role not in ("user", "assistant"):
+            continue
+        txt = " ".join(str(m.get("content", "")).split())
+        if len(txt) > _CONDENSE_TURN_CHARS:
+            txt = txt[:_CONDENSE_TURN_CHARS] + " …"
+        lines.append(f"{'USER' if role == 'user' else 'ASSISTANT'}: {txt}")
+    return "\n".join(lines)
+
+
+def _condense_follow_up(user_msg: str, history: list, model: str) -> tuple[str, str]:
+    """Resolve a follow-up against the conversation (conversational-RAG "query
+    condensation"). Returns (mode, standalone): mode is "same" when it continues
+    the current topic/records (reformat, drill in, accept an offer the assistant
+    made) or "new" when it needs a fresh search; standalone is the follow-up
+    rewritten to make sense on its own. ("", "") on any failure — callers fall
+    back to the keyword heuristic."""
+    transcript = _recent_transcript(history)
+    if not transcript:
+        return "", ""
+    prompt = (
+        "You resolve follow-up messages in a chat about the user's personal "
+        "archive (email, notes, texts, documents, photos, calendar).\n\n"
+        f"CONVERSATION SO FAR:\n{transcript}\n\n"
+        f"NEW USER MESSAGE: {user_msg}\n\n"
+        "Decide:\n"
+        "- SAME if the message continues the current subject: it reformats, "
+        "shortens, or drills into the last answer, or accepts/answers something "
+        "the assistant just offered or asked (e.g. the assistant offered to pull "
+        "game titles and the user says \"pull a list of titles\").\n"
+        "- NEW if it asks about a different subject or thing — even in the same "
+        "sources (board games → \"what about chess?\" is NEW).\n"
+        "Then rewrite the message as ONE standalone request that makes full "
+        "sense without the conversation (resolve 'that', 'those', 'titles', "
+        "'yes', etc. to what they refer to; keep names, senders, and dates). "
+        "Keep it under 50 words.\n\n"
+        "Reply with exactly two lines and nothing else:\n"
+        "MODE: SAME or NEW\n"
+        "QUERY: <standalone request>"
+    )
+    try:
+        out = chat_user_prompt(model=model, prompt=prompt, max_tokens=800, stream=False)
+    except Exception:
+        return "", ""
+    mm = re.search(r"MODE\s*[:\-]\s*\**\s*(SAME|NEW)\b", out or "", re.I)
+    mq = re.search(r"QUERY\s*[:\-]\s*(.+)", out or "", re.I)
+    if not (mm and mq):
+        return "", ""
+    standalone = mq.group(1).strip().strip("*").strip().strip('"').strip("'").strip()
+    if not standalone:
+        return "", ""
+    if len(standalone) > 500:
+        standalone = standalone[:500].rsplit(" ", 1)[0]
+    return mm.group(1).lower(), standalone
+
+
+def _heuristic_follow_up_mode(user_msg: str) -> str:
+    """Keyword fallback used only when the model can't condense the follow-up."""
+    ql = user_msg.lower()
+    referential = any(
+        f" {w} " in f" {ql} "
+        for w in ("that", "those", "these", "them", "it", "this", "they")
+    )
+    topic_terms = [t for t in _query_content_terms(ql) if t not in _FOLLOWUP_META]
+    return "new" if (topic_terms and not referential) else "same"
+
+
 def chat_follow_up(user_msg: str, history: list, model: str,
                    db_path: Path | None = None, top_k: int = 15):
     """Continue the conversation. History is in Gradio's messages format
     (list of {role, content}). Returns (updated_history, cleared_input).
 
-    A follow-up that names a NEW topic ("what about Been Verified?") is no longer
-    confined to the previous search's records: we retrieve fresh records for it
-    and merge them with the prior context, so the model doesn't falsely deny
-    data that IS in the index just because the last search didn't surface it."""
+    The follow-up is first rewritten against the conversation into a standalone
+    request (so "pull a list of titles" after a board-game answer means board
+    game titles, not notes titled "… Pull"). SAME-topic follow-ups answer over
+    the previous search's records plus a few fresh rows for the resolved
+    request; NEW-topic follow-ups search afresh — and both paths see the
+    conversation so far."""
     user_msg = (user_msg or "").strip()
     history = list(history or [])
     if not user_msg:
         return history, ""
-    # Retrieve fresh records only when the follow-up names a NEW topic — not for
-    # meta-instructions ("summarize that shorter") or references to the prior
-    # answer ("those", "them"), which must stay a drill-down over prior context.
-    ql = user_msg.lower()
-    _referential = any(
-        f" {w} " in f" {ql} "
-        for w in ("that", "those", "these", "them", "it", "this", "they")
-    )
-    _topic_terms = [t for t in _query_content_terms(ql) if t not in _FOLLOWUP_META]
-    fresh_rows: list = []
-    if db_path is not None and _topic_terms and not _referential:
-        try:
-            sort = SORT_RECENT if _wants_recent_sort(user_msg) else SORT_RELEVANT
-            fresh_rows = _retrieve_rows(
-                db_path=db_path, question=user_msg, top_k=top_k,
-                sort_by=sort, restrict_finance=False,
-            )
-        except Exception:
-            fresh_rows = []
 
-    if fresh_rows:
-        # New-topic follow-up: answer with the SAME prompt the main search uses —
-        # records go in the USER turn, where this small model actually reads them
-        # (the chat structure buried them in the system message and the model
-        # denied records that were right in front of it). Refresh the stored
-        # context so later drill-down follow-ups work on this new topic.
-        prompt = _build_prompt(user_msg, fresh_rows, conversational=True)
-        reply, err = _safe_chat(model=model, prompt=prompt)
-        if reply:
-            cap = _prompt_field_cap_for_model(model)
-            new_ctx = "\n\n---\n\n".join(
-                row_to_prompt_block(r, field_char_cap=cap) for r in fresh_rows
-            )
-            _set_last_convo(new_ctx, user_msg, reply)
-    else:
-        # Pure drill-down over the previous search's records (pronouns, "shorter").
-        context = str(_LAST_CONVO.get("context") or "")
-        if not context:
+    mode, standalone = _condense_follow_up(user_msg, history, model)
+    route = "condensed"
+    if not mode:
+        mode, standalone, route = _heuristic_follow_up_mode(user_msg), user_msg, "heuristic"
+    prior_ctx = str(_LAST_CONVO.get("context") or "")
+    if mode == "same" and not prior_ctx:
+        mode = "new"
+
+    def _fetch(q: str) -> list:
+        if db_path is None:
+            return []
+        try:
+            sort = SORT_RECENT if _wants_recent_sort(q) else SORT_RELEVANT
+            return list(_retrieve_rows(
+                db_path=db_path, question=q, top_k=top_k,
+                sort_by=sort, restrict_finance=False,
+            ))
+        except Exception:
+            return []
+
+    cap = _prompt_field_cap_for_model(model)
+    reply, err = "", None
+    if mode == "new":
+        fresh_rows = _fetch(standalone)
+        if fresh_rows:
+            # Records go in the USER turn (where the model reliably reads them);
+            # the resolved request is what gets answered, with the conversation
+            # prepended so the reply still fits the thread.
+            transcript = _recent_transcript(history)
+            prompt = _build_prompt(standalone, fresh_rows, conversational=True)
+            if transcript:
+                prompt = (
+                    f"CONVERSATION SO FAR (for context only):\n{transcript}\n\n"
+                    f"The user's latest message was: {user_msg!r} — resolved to the "
+                    "request below.\n\n" + prompt
+                )
+            reply, err = _safe_chat(model=model, prompt=prompt)
+            if reply:
+                new_ctx = "\n\n---\n\n".join(
+                    row_to_prompt_block(r, field_char_cap=cap) for r in fresh_rows
+                )
+                _set_last_convo(new_ctx, standalone, reply,
+                                uuids=[str(r["uuid"]) for r in fresh_rows])
+            route += ":new"
+        elif not prior_ctx:
             history.append({"role": "user", "content": user_msg})
             history.append({"role": "assistant", "content": "Run a search first — then "
                             "I can answer follow-ups about that result."})
             return history, ""
+        else:
+            mode = "same"  # nothing new found: answer over what we already have
+
+    if mode == "same":
+        # Drill-down over the previous records, topped up with a few rows for the
+        # resolved request (the prior records may have been cut at the per-field
+        # cap, or the offer may concern a sibling record).
+        seen = set(_LAST_CONVO.get("uuids") or [])
+        extra = [r for r in _fetch(standalone) if str(r["uuid"]) not in seen][:6]
+        context = prior_ctx
+        if extra:
+            context += "\n\n---\n\n" + "\n\n---\n\n".join(
+                row_to_prompt_block(r, field_char_cap=cap) for r in extra
+            )
         messages = [{"role": "system", "content": _chat_system_prompt(context)}]
         for m in history:
             role = m.get("role") if isinstance(m, dict) else None
             if role in ("user", "assistant"):
                 messages.append({"role": role, "content": str(m.get("content", ""))})
-        messages.append({"role": "user", "content": user_msg})
+        turn = user_msg
+        if standalone and standalone.strip().lower() != user_msg.lower():
+            turn = f"{user_msg}\n\n(In this conversation that means: {standalone})"
+        messages.append({"role": "user", "content": turn})
         reply, err = _safe_chat_messages(model=model, messages=messages)
+        route += f":same+{len(extra)}"
 
     if not reply:
         reply = f"(follow-up failed: {err})" if err else "(no response)"
-    _log_query(user_msg, status="error" if err else "followup", model=model)
+    _log_query(user_msg, status="error" if err else "followup",
+               route=f"{route} → {standalone[:160]}", model=model)
     history.append({"role": "user", "content": user_msg})
     history.append({"role": "assistant", "content": reply})
     return history, ""
@@ -1961,7 +2073,10 @@ def _llm_rewrite_query(question: str, rows: list, model: str) -> str:
         "Output ONLY the query text — no quotes, no labels, no explanation."
     )
     try:
-        out = chat_user_prompt(model=model, prompt=prompt, max_tokens=40, stream=False)
+        # Budget must clear a reasoning model's thinking (Qwen4 spends ~100+
+        # tokens even with /no_think); at 40 the client fell back to returning
+        # the chain-of-thought itself as the "query".
+        out = chat_user_prompt(model=model, prompt=prompt, max_tokens=600, stream=False)
     except Exception:
         return ""
     line = (out or "").strip().splitlines()[0] if (out or "").strip() else ""
@@ -3494,7 +3609,8 @@ def answer_question(
             hit_md = _rows_to_hit_summary(rows)
             gallery, gallery_paths = _rows_to_gallery(rows)
             # Seed follow-up chat from the cached records too.
-            _set_last_convo(str(cached.get("context", "")), q, answer)
+            _set_last_convo(str(cached.get("context", "")), q, answer,
+                            uuids=list(cached.get("uuids") or []))
             _log_query(q, status="cache", hits=len(rows), route=route, model=used_model)
             return answer, rows, stats, hit_md, gallery, gallery_paths
 
@@ -3670,7 +3786,8 @@ def answer_question(
     # without re-retrieving. Same field cap as the answer prompt used.
     cap = _prompt_field_cap_for_model(first_model)
     context_block = "\n\n---\n\n".join(row_to_prompt_block(r, field_char_cap=cap) for r in prompt_rows)
-    _set_last_convo(context_block, effective_query, answer)
+    _set_last_convo(context_block, effective_query, answer,
+                    uuids=[str(r["uuid"]) for r in prompt_rows])
 
     cache[key] = {
         "cached_at_unix": now,
@@ -3679,6 +3796,7 @@ def answer_question(
         "used_model": used_model,
         "route": route,
         "context": context_block,
+        "uuids": [str(r["uuid"]) for r in prompt_rows],
     }
     _save_cache(_CACHE_PATH, cache)
 
